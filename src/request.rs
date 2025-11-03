@@ -81,6 +81,49 @@ pub async fn wait_cursor_request(
     Ok(result)
 }
 
+/// Similar to wait_cursor_request but extracts primary_key() instead of key() from cursors.
+///
+/// This is essential for index queries where we need the actual primary key, not the index key.
+/// For example, when querying by "updated_at" index, we want the RID (primary key),
+/// not the timestamp (index key).
+pub async fn wait_cursor_request_with_primary_keys(
+    request: IdbRequest,
+    limit: Option<u32>,
+    offset: Option<u32>,
+    map_err: fn(JsValue) -> Error,
+) -> crate::Result<Vec<(JsValue, JsValue)>> {
+    let offset = offset.unwrap_or_default();
+
+    let advancing = if offset == 0 {
+        Arc::new(AtomicBool::new(false))
+    } else {
+        Arc::new(AtomicBool::new(true))
+    };
+
+    let seen = Arc::new(AtomicU32::new(0));
+
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+
+    let cursor_closure = get_cursor_closure_with_primary_keys(sender, seen, advancing, limit, offset);
+    request.set_onsuccess(Some(get_callback(&cursor_closure)));
+
+    let mut result = Vec::new();
+
+    while let Some(pair) = receiver.recv().await {
+        match pair.map_err(map_err)? {
+            CursorAction::Break => break,
+            CursorAction::BreakWithValue(key, value) => {
+                result.push((key, value));
+                break;
+            }
+            CursorAction::Continue => continue,
+            CursorAction::ContinueWithValue(key, value) => result.push((key, value)),
+        }
+    }
+
+    Ok(result)
+}
+
 pub enum CursorAction {
     Break,
     BreakWithValue(JsValue, JsValue),
@@ -282,6 +325,76 @@ fn cursor_closure_inner(
                         Ok(CursorAction::ContinueWithValue(key, value))
                     }
                     std::cmp::Ordering::Equal => Ok(CursorAction::BreakWithValue(key, value)),
+                    std::cmp::Ordering::Greater => Ok(CursorAction::Break),
+                }
+            }
+        }
+    }
+}
+
+fn get_cursor_closure_with_primary_keys(
+    sender: UnboundedSender<Result<CursorAction, JsValue>>,
+    seen: Arc<AtomicU32>,
+    advancing: Arc<AtomicBool>,
+    limit: Option<u32>,
+    offset: u32,
+) -> Closure<dyn FnMut(Event) -> crate::Result<()>> {
+    Closure::wrap(Box::new(move |event| {
+        sender
+            .send(cursor_closure_inner_with_primary_keys(
+                event, &seen, &advancing, limit, offset,
+            ))
+            .map_err(|_| Error::AsyncChannelError)
+    }) as Box<dyn FnMut(Event) -> crate::Result<()>>)
+}
+
+fn cursor_closure_inner_with_primary_keys(
+    event: Event,
+    seen: &AtomicU32,
+    advancing: &AtomicBool,
+    limit: Option<u32>,
+    offset: u32,
+) -> Result<CursorAction, JsValue> {
+    let target = event.target().ok_or(Error::EventTargetNotFound)?;
+    let request: &IdbRequest = AsRef::<JsValue>::as_ref(&target).unchecked_ref();
+
+    let result = request.result()?;
+    if result.is_falsy() {
+        return Ok(CursorAction::Break);
+    }
+
+    let cursor = IdbCursorWithValue::from(result);
+
+    if advancing.load(Ordering::Relaxed) {
+        cursor.advance(offset)?;
+        advancing.store(false, Ordering::Relaxed);
+
+        Ok(CursorAction::Continue)
+    } else {
+        // KEY CHANGE: Extract primary_key() instead of key()
+        let primary_key = cursor.primary_key()?;
+        let value = cursor.value()?;
+
+        if value.is_falsy() {
+            return Ok(CursorAction::Break);
+        }
+
+        seen.fetch_add(1, Ordering::Relaxed);
+
+        match limit {
+            None => {
+                cursor.continue_()?;
+                Ok(CursorAction::ContinueWithValue(primary_key, value))
+            }
+            Some(limit) => {
+                let current_seen = seen.load(Ordering::Relaxed);
+
+                match current_seen.cmp(&limit) {
+                    std::cmp::Ordering::Less => {
+                        cursor.continue_()?;
+                        Ok(CursorAction::ContinueWithValue(primary_key, value))
+                    }
+                    std::cmp::Ordering::Equal => Ok(CursorAction::BreakWithValue(primary_key, value)),
                     std::cmp::Ordering::Greater => Ok(CursorAction::Break),
                 }
             }

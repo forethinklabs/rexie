@@ -2,7 +2,7 @@ use wasm_bindgen::JsValue;
 use web_sys::IdbIndex;
 
 use crate::{
-    request::{wait_cursor_request, wait_request},
+    request::{wait_cursor_request, wait_cursor_request_with_primary_keys, wait_request},
     Direction, Error, KeyRange, Result,
 };
 
@@ -63,6 +63,33 @@ impl StoreIndex {
         .map_err(Error::IndexedDbRequestError)?;
 
         wait_cursor_request(request, limit, offset, Error::IndexedDbRequestError).await
+    }
+
+    /// Gets all (primary_key, value) pairs from the index with given key range, limit, offset and direction.
+    ///
+    /// Unlike `get_all()`, this extracts the primary key from cursors instead of the index key,
+    /// enabling reconstruction of (PrimaryKey, Value) tuples for queries where the primary key
+    /// is not duplicated inside the value.
+    pub async fn scan_with_primary_keys(
+        &self,
+        key_range: Option<&KeyRange>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+        direction: Option<Direction>,
+    ) -> Result<Vec<(JsValue, JsValue)>> {
+        let request = match (key_range, direction) {
+            (Some(key_range), Some(direction)) => self
+                .idb_index
+                .open_cursor_with_range_and_direction(key_range.as_ref(), direction.into()),
+            (Some(key_range), None) => self.idb_index.open_cursor_with_range(key_range.as_ref()),
+            (None, Some(direction)) => self
+                .idb_index
+                .open_cursor_with_range_and_direction(&JsValue::null(), direction.into()),
+            _ => self.idb_index.open_cursor(),
+        }
+        .map_err(Error::IndexedDbRequestError)?;
+
+        wait_cursor_request_with_primary_keys(request, limit, offset, Error::IndexedDbRequestError).await
     }
 
     /// Counts the number of key value pairs in the store
